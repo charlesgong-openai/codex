@@ -1,3 +1,4 @@
+use codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID;
 use codex_config::McpServerConfig;
 use codex_config::McpServerEnvVar;
 use codex_config::McpServerTransportConfig;
@@ -8,6 +9,7 @@ use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
 use tracing::warn;
 
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +21,14 @@ enum PluginMcpSource<'a> {
         root: &'a PathUri,
         environment_id: &'a str,
     },
+}
+
+#[derive(Debug)]
+struct PluginMcpPlaceholderValues {
+    native_plugin_root: String,
+    cwd_plugin_root: String,
+    native_home: Option<String>,
+    cwd_home: Option<String>,
 }
 
 /// One plugin MCP server that could not be normalized into runtime configuration.
@@ -91,6 +101,49 @@ impl PluginMcpSource<'_> {
             Self::Environment { root, .. } => root.to_string(),
         }
     }
+
+    fn placeholder_values(self) -> PluginMcpPlaceholderValues {
+        let (native_plugin_root, cwd_plugin_root, is_local) = match self {
+            Self::Host { root } => {
+                let root = root.display().to_string();
+                (root.clone(), root, true)
+            }
+            Self::Environment {
+                root,
+                environment_id,
+            } => (
+                root.inferred_native_path_string(),
+                root.to_string(),
+                environment_id == DEFAULT_MCP_SERVER_ENVIRONMENT_ID,
+            ),
+        };
+        let home = is_local.then(plugin_mcp_home_dir).flatten();
+        let native_home = home
+            .as_ref()
+            .map(|home| home.to_string_lossy().into_owned());
+        let cwd_home = match self {
+            Self::Host { .. } => native_home.clone(),
+            Self::Environment { .. } => home
+                .as_ref()
+                .and_then(|home| PathUri::from_host_native_path(home).ok())
+                .map(|home| home.to_string()),
+        };
+        PluginMcpPlaceholderValues {
+            native_plugin_root,
+            cwd_plugin_root,
+            native_home,
+            cwd_home,
+        }
+    }
+}
+
+fn plugin_mcp_home_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute())
 }
 
 fn parse_plugin_mcp_config_from(
@@ -275,6 +328,8 @@ fn normalize_plugin_mcp_server_value(
         }
     }
 
+    expand_stdio_placeholders(&mut object, source);
+
     if let PluginMcpSource::Host { root } = source
         && let Some(JsonValue::String(cwd)) = object.get("cwd")
         && !Path::new(cwd).is_absolute()
@@ -286,6 +341,99 @@ fn normalize_plugin_mcp_server_value(
     }
 
     object
+}
+
+fn expand_stdio_placeholders(object: &mut JsonMap<String, JsonValue>, source: PluginMcpSource<'_>) {
+    if !object.contains_key("command") {
+        return;
+    }
+    let values = source.placeholder_values();
+    if let Some(command) = object.get_mut("command") {
+        expand_json_string(
+            command,
+            &values.native_plugin_root,
+            values.native_home.as_deref(),
+        );
+    }
+    if let Some(JsonValue::Array(args)) = object.get_mut("args") {
+        for arg in args {
+            expand_json_string(
+                arg,
+                &values.native_plugin_root,
+                values.native_home.as_deref(),
+            );
+        }
+    }
+    if let Some(JsonValue::Object(env)) = object.get_mut("env") {
+        for value in env.values_mut() {
+            expand_json_string(
+                value,
+                &values.native_plugin_root,
+                values.native_home.as_deref(),
+            );
+        }
+    }
+    if let Some(cwd) = object.get_mut("cwd") {
+        expand_json_string(cwd, &values.cwd_plugin_root, values.cwd_home.as_deref());
+    }
+}
+
+fn expand_json_string(value: &mut JsonValue, plugin_root: &str, home: Option<&str>) {
+    if let JsonValue::String(value) = value {
+        *value = expand_plugin_mcp_placeholders(value, plugin_root, home);
+    }
+}
+
+fn expand_plugin_mcp_placeholders(value: &str, plugin_root: &str, home: Option<&str>) -> String {
+    let mut expanded = String::with_capacity(value.len());
+    let mut remaining = value;
+    while let Some(dollar_index) = remaining.find('$') {
+        expanded.push_str(&remaining[..dollar_index]);
+        let candidate = &remaining[dollar_index..];
+        if let Some(braced) = candidate.strip_prefix("${")
+            && let Some(end_index) = braced.find('}')
+        {
+            let name = &braced[..end_index];
+            let replacement = if is_plugin_root_variable(name) {
+                Some(plugin_root)
+            } else if name == "HOME" {
+                home
+            } else {
+                None
+            };
+            if let Some(replacement) = replacement {
+                expanded.push_str(replacement);
+                remaining = &braced[end_index + 1..];
+                continue;
+            }
+        }
+        if let Some(after_home) = candidate.strip_prefix("$HOME")
+            && let Some(home) = home
+            && after_home
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+        {
+            expanded.push_str(home);
+            remaining = after_home;
+            continue;
+        }
+        expanded.push('$');
+        remaining = &candidate[1..];
+    }
+    expanded.push_str(remaining);
+    expanded
+}
+
+fn is_plugin_root_variable(name: &str) -> bool {
+    name.ends_with("PLUGIN_ROOT")
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_uppercase() || byte == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 #[cfg(test)]

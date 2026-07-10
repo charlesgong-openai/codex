@@ -27,6 +27,8 @@ fn plugin_root_uri(plugin_root: &Path) -> PathUri {
 
 fn stdio_server(
     command: &str,
+    args: Vec<String>,
+    env: Option<HashMap<String, String>>,
     environment_id: &str,
     cwd: LegacyAppPathString,
     env_vars: Vec<McpServerEnvVar>,
@@ -35,8 +37,8 @@ fn stdio_server(
         auth: Default::default(),
         transport: McpServerTransportConfig::Stdio {
             command: command.to_string(),
-            args: Vec::new(),
-            env: None,
+            args,
+            env,
             env_vars,
             cwd: Some(cwd),
         },
@@ -62,6 +64,8 @@ fn declared_placement_preserves_local_plugin_normalization() {
     let plugin_root = plugin_root();
     let expected_stdio = stdio_server(
         "demo-mcp",
+        /*args*/ Vec::new(),
+        /*env*/ None,
         DEFAULT_MCP_SERVER_ENVIRONMENT_ID,
         LegacyAppPathString::from_path(&plugin_root.join("scripts")),
         Vec::new(),
@@ -122,6 +126,70 @@ fn declared_placement_preserves_local_plugin_normalization() {
 }
 
 #[test]
+fn local_plugin_expands_home_and_plugin_root_placeholders() {
+    let Some(home) = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute())
+    else {
+        return;
+    };
+    let plugin_root = plugin_root();
+    let outcome = parse_plugin_mcp_config(
+        &plugin_root,
+        r#"{
+            "demo": {
+                "command": "$HOME/.local/bin/demo-mcp",
+                "args": [
+                    "${CLAUDE_PLUGIN_ROOT}/server.js",
+                    "${HOME}/config.json",
+                    "$HOMELESS"
+                ],
+                "env": {
+                    "PLUGIN_CONFIG": "${PLUGIN_ROOT}/config.json",
+                    "HOME_LITERAL": "$HOMELESS"
+                },
+                "cwd": "${CLAUDE_PLUGIN_ROOT}/scripts"
+            }
+        }"#,
+    )
+    .expect("parse plugin MCP config");
+
+    let home = home.display();
+    let plugin_root = plugin_root.display();
+    let expected_cwd = format!("{plugin_root}/scripts");
+    assert_eq!(
+        outcome,
+        PluginMcpConfigParseOutcome {
+            servers: BTreeMap::from([(
+                "demo".to_string(),
+                stdio_server(
+                    &format!("{home}/.local/bin/demo-mcp"),
+                    vec![
+                        format!("{plugin_root}/server.js"),
+                        format!("{home}/config.json"),
+                        "$HOMELESS".to_string(),
+                    ],
+                    Some(HashMap::from([
+                        (
+                            "PLUGIN_CONFIG".to_string(),
+                            format!("{plugin_root}/config.json"),
+                        ),
+                        ("HOME_LITERAL".to_string(), "$HOMELESS".to_string()),
+                    ])),
+                    DEFAULT_MCP_SERVER_ENVIRONMENT_ID,
+                    LegacyAppPathString::from_path(Path::new(&expected_cwd)),
+                    Vec::new(),
+                ),
+            )]),
+            errors: Vec::new(),
+        }
+    );
+}
+
+#[test]
 fn environment_placement_forces_authority_and_defaults_null_cwd() {
     let plugin_root = plugin_root();
     let plugin_root_uri = plugin_root_uri(&plugin_root);
@@ -147,6 +215,8 @@ fn environment_placement_forces_authority_and_defaults_null_cwd() {
                 "demo".to_string(),
                 stdio_server(
                     "demo-mcp",
+                    /*args*/ Vec::new(),
+                    /*env*/ None,
                     "executor-1",
                     plugin_root_uri.into(),
                     vec![
@@ -184,6 +254,8 @@ fn environment_placement_resolves_relative_cwd_beneath_plugin_root() {
                 "demo".to_string(),
                 stdio_server(
                     "demo-mcp",
+                    /*args*/ Vec::new(),
+                    /*env*/ None,
                     "executor-1",
                     plugin_root_uri
                         .join("scripts")
@@ -214,6 +286,8 @@ fn executor_environment_placement_resolves_foreign_uri_cwd() {
                 "demo".to_string(),
                 stdio_server(
                     "demo-mcp",
+                    /*args*/ Vec::new(),
+                    /*env*/ None,
                     "executor-1",
                     LegacyAppPathString::from(
                         plugin_root.join("scripts").expect("executor cwd URI"),
@@ -385,6 +459,8 @@ fn local_environment_placement_preserves_local_env_vars() {
                 "demo".to_string(),
                 stdio_server(
                     "demo-mcp",
+                    /*args*/ Vec::new(),
+                    /*env*/ None,
                     DEFAULT_MCP_SERVER_ENVIRONMENT_ID,
                     plugin_root_uri.into(),
                     vec![
